@@ -1,0 +1,152 @@
+services:
+  mysql:
+    image: ${MYSQL_IMAGE:-docker.arvancloud.ir/library/mysql:8.4}
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: nexora
+      MYSQL_USER: nexora
+      MYSQL_PASSWORD: nexora
+      MYSQL_ROOT_PASSWORD: nexora_root
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pnexora_root"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+  redis:
+    image: ${REDIS_IMAGE:-docker.arvancloud.ir/library/redis:7-alpine}
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  minio:
+    image: ${MINIO_IMAGE:-docker.arvancloud.ir/minio/minio:latest}
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: nexora
+      MINIO_ROOT_PASSWORD: nexora_minio_secret
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  minio-init:
+    image: ${MINIO_MC_IMAGE:-docker.arvancloud.ir/minio/mc:latest}
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 nexora nexora_minio_secret &&
+      mc mb --ignore-existing local/nexora &&
+      mc anonymous set none local/nexora &&
+      exit 0
+      "
+    restart: "no"
+
+  mailpit:
+    image: ${MAILPIT_IMAGE:-docker.arvancloud.ir/axllent/mailpit:latest}
+    restart: unless-stopped
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    environment:
+      MP_MAX_MESSAGES: 500
+
+  app:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runner
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: mysql://nexora:nexora@mysql:3306/nexora
+      REDIS_URL: redis://redis:6379
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-change-me-in-production-please-32b}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:-http://localhost:3000}
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      S3_ENDPOINT: http://minio:9000
+      S3_REGION: us-east-1
+      S3_BUCKET: nexora
+      S3_ACCESS_KEY: nexora
+      S3_SECRET_KEY: nexora_minio_secret
+      S3_FORCE_PATH_STYLE: "true"
+      SMTP_HOST: mailpit
+      SMTP_PORT: 1025
+      SMTP_FROM: "Nexora <noreply@nexora.local>"
+      BILLING_PROVIDER: ${BILLING_PROVIDER:-demo}
+    ports:
+      - "3000:3000"
+    command: ["node", "server.js"]
+
+  worker:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: worker
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: mysql://nexora:nexora@mysql:3306/nexora
+      REDIS_URL: redis://redis:6379
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:-change-me-in-production-please-32b}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:-http://localhost:3000}
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      S3_ENDPOINT: http://minio:9000
+      S3_REGION: us-east-1
+      S3_BUCKET: nexora
+      S3_ACCESS_KEY: nexora
+      S3_SECRET_KEY: nexora_minio_secret
+      S3_FORCE_PATH_STYLE: "true"
+      SMTP_HOST: mailpit
+      SMTP_PORT: 1025
+      SMTP_FROM: "Nexora <noreply@nexora.local>"
+      BILLING_PROVIDER: ${BILLING_PROVIDER:-demo}
+    command: ["npx", "tsx", "worker/index.ts"]
+
+volumes:
+  mysql_data:
+  redis_data:
+  minio_data:
